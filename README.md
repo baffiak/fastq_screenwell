@@ -53,8 +53,7 @@ enter the sample. Each well therefore ends up with N non-rRNA reads, assuming it
 
 This is the main change, and it is not alignment.
 
-All sampled reads from all wells are reduced to canonical k-mer minimizers (k = 25, window 8;
-Roberts *et al.* 2004) and stored in one hash table. Then each genome is streamed once from disk,
+All sampled reads from all wells are reduced to canonical k-mer minimizers (k = 25, window 8) and stored in one hash table. Then each genome is streamed once from disk,
 and every genome k-mer is looked up in that table. There is no index to build or load, and adding
 or removing a genome means editing the conf, not building a barnyard reference. On 4 threads,
 500 Mb of sequence is scanned in about 3 s.
@@ -114,24 +113,5 @@ Optional:
 
 ## References
 
-Main resources used to build this and thanks to them:
 - Wingett SW, Andrews S. **FastQ Screen: A tool for multi-genome mapping and quality control.**
   *F1000Research* 2018;7:1338. https://doi.org/10.12688/f1000research.15931.2
-- Kopylova E, Noé L, Touzet H. **SortMeRNA: fast and accurate filtering of ribosomal RNAs in
-  metatranscriptomic data.** *Bioinformatics* 2012;28(24):3211–3217.
-  https://doi.org/10.1093/bioinformatics/bts611
-- Li H, Durbin R. **Fast and accurate short read alignment with Burrows–Wheeler transform.**
-  *Bioinformatics* 2009;25(14):1754–1760. https://doi.org/10.1093/bioinformatics/btp324
-
-Additional resources used as inspiration.
-- Roberts M, Hayes W, Hunt BR, Mount SM, Yorke JA. **Reducing storage requirements for
-  biological sequence comparison.** *Bioinformatics* 2004;20(18):3363–3369.
-  https://doi.org/10.1093/bioinformatics/bth408
-- Wood DE, Lu J, Langmead B. **Improved metagenomic analysis with Kraken 2.** *Genome Biology*
-  2019;20:257. https://doi.org/10.1186/s13059-019-1891-0
-- Alpern D, Gardeux V, Russeil J, *et al.* **BRB-seq: ultra-affordable high-throughput
-  transcriptomics enabled by bulk RNA barcoding and sequencing.** *Genome Biology* 2019;20:71.
-  https://doi.org/10.1186/s13059-019-1671-x
-- Ye C, Ho DJ, Neri M, *et al.* **DRUG-seq for miniaturized high-throughput transcriptome
-  profiling in drug discovery.** *Nature Communications* 2018;9:4307.
-  https://doi.org/10.1038/s41467-018-06500-x
