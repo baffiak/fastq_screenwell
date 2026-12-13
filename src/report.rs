@@ -79,15 +79,15 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Sequential blue ramp (light -> dark), interpolated.
+/// Sequential teal ramp (white -> #01665e), interpolated.
 const RAMP: [(u8, u8, u8); 7] = [
-    (0xf4, 0xf8, 0xfd),
-    (0xcc, 0xe3, 0xfd),
-    (0x9d, 0xc8, 0xf7),
-    (0x51, 0x9c, 0xed),
-    (0x25, 0x7d, 0xe0),
-    (0x1b, 0x64, 0xbe),
-    (0x0e, 0x3d, 0x7e),
+    (0xf7, 0xfb, 0xfa),
+    (0xd5, 0xee, 0xea),
+    (0xa8, 0xdc, 0xd3),
+    (0x6f, 0xc1, 0xb4),
+    (0x35, 0x97, 0x8f),
+    (0x0d, 0x7d, 0x73),
+    (0x01, 0x66, 0x5e),
 ];
 
 fn ramp(pct: f64) -> (String, bool) {
@@ -101,34 +101,56 @@ fn ramp(pct: f64) -> (String, bool) {
     (format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2), t > 3.2)
 }
 
-const CAT_COLORS: [&str; 4] = ["#257de0", "#f47230", "#00b894", "#f2a600"];
 const CAT_LABELS: [&str; 4] = [
-    "One hit, one genome",
-    "Multiple hits, one genome",
-    "One hit, multiple genomes",
-    "Multiple hits, multiple genomes",
+    "One hit / one genome",
+    "Multiple hits / one genome",
+    "One hit / multiple genomes",
+    "Multiple hits / multiple genomes",
 ];
+
+/// String literal safe inside a <script> block.
+fn js_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '<' => o.push_str("\\u003c"),
+            '>' => o.push_str("\\u003e"),
+            '&' => o.push_str("\\u0026"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => write!(o, "\\u{:04x}", c as u32).unwrap(),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
 
 pub fn html(r: &Results, summary: &[(String, String)], subset: usize) -> String {
     let ng = r.genomes.len();
     let mut h = String::new();
     h.push_str(r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>fastq_screenwell report</title>
 <style>
-:root{color-scheme:light;--surface:#fff;--text:#191919;--text2:#666;--grid:#e6e6e6}
+:root{color-scheme:light;--surface:#fff;--text:#191919;--text2:#666}
 body{font:13px/1.4 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--text);background:var(--surface);margin:24px;max-width:1400px}
-h1{font-size:20px;margin:0 0 4px} h2{font-size:16px;margin:28px 0 6px} p.note{color:var(--text2);margin:2px 0 10px}
+h1{font-size:20px;margin:0 0 4px} h2{font-size:16px;margin:24px 0 6px} p.note{color:var(--text2);margin:2px 0 8px}
 table.sum td{padding:1px 12px 1px 0;vertical-align:top} table.sum td:first-child{color:var(--text2)}
-.legend{display:flex;gap:16px;flex-wrap:wrap;margin:6px 0 10px;color:var(--text2)}
-.legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;background:var(--c);vertical-align:-1px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;margin:4px 0 6px;color:var(--text2);font-size:12px}
+.legend span::before{content:"";display:inline-block;width:10px;height:10px;margin-right:5px;background:var(--c);vertical-align:-1px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:32px;align-items:start}
+.ps{display:flex;gap:16px;align-items:flex-start}
+.ps ol{list-style:none;margin:0;padding:0}
+.ps li{padding:1px 6px;cursor:pointer;white-space:nowrap}
+#sample{position:sticky;top:10px}
+.ps li:hover{background:#eef3f8} .ps li.sel{background:#0571b0;color:#fff} .ps li.low{color:#c4232c} .ps li.sel.low{color:#fff}
 table.hm{border-collapse:separate;border-spacing:2px;font-variant-numeric:tabular-nums}
-table.hm th{font-weight:600;font-size:11px;padding:2px 4px;cursor:pointer;user-select:none;position:sticky;top:0;background:var(--surface);white-space:nowrap}
+table.hm th{font-weight:600;font-size:11px;padding:2px 4px;white-space:nowrap}
 table.hm th.g{writing-mode:vertical-rl;transform:rotate(180deg);height:110px;text-align:left;vertical-align:bottom}
-table.hm th:hover{color:#257de0}
 table.hm td{font-size:11px;padding:1px 5px;white-space:nowrap}
 table.hm td.v{text-align:right;min-width:34px;border-radius:2px}
 table.hm td.n{text-align:right;color:var(--text2)}
 table.hm tr.low td.w{color:#c4232c}
-table.hm tbody tr:hover td.w{text-decoration:underline}
 .scale{display:flex;align-items:center;gap:6px;color:var(--text2);font-size:11px}
 .scale .bar{width:220px;height:10px;border-radius:2px;background:linear-gradient(90deg,"#);
     for (i, c) in RAMP.iter().enumerate() {
@@ -143,69 +165,28 @@ table.hm tbody tr:hover td.w{text-decoration:underline}
     }
     h.push_str("</table>\n");
 
-    // --- pooled fastq_screen-style chart
-    let mut pooled = vec![[0u64; 5]; ng];
+    // --- FastQ Screen-style charts (drawn by the script below)
+    let legend = "<div class=\"legend\"><span style=\"--c:#92c5de\">One hit / one genome</span><span style=\"--c:#0571b0\">Multiple hits / one genome</span><span style=\"--c:#f4a582\">One hit / multiple genomes</span><span style=\"--c:#ca0020\">Multiple hits / multiple genomes</span><span style=\"--c:#999999\">No hits</span></div>";
+    write!(h, "<div class=\"cols\"><div><h2>All wells pooled</h2>{legend}<div id=\"pooled\"></div>\n").unwrap();
+    write!(h, "<h2>Per sample</h2><p class=\"note\">Click a sample to show its chart. Samples in red have fewer than {} screened reads.</p>", subset).unwrap();
+    h.push_str("<div class=\"ps\"><ol id=\"slist\">");
     for w in 0..r.wells.len() {
-        for g in 0..ng {
-            for c in 0..5 {
-                pooled[g][c] += r.cat[w][g][c];
-            }
-        }
+        write!(h, "<li data-i=\"{w}\"{} title=\"{}\">{}</li>", if (r.screened[w] as usize) < subset { " class=\"low\"" } else { "" }, esc(&r.barcodes[w]), esc(&r.wells[w])).unwrap();
     }
-    let tot: u64 = r.screened.iter().sum();
-    let tot_nohit: u64 = r.nohit.iter().sum();
-    let pct = |x: u64, n: u64| if n == 0 { 0.0 } else { x as f64 * 100.0 / n as f64 };
-    h.push_str("<h2>All wells pooled</h2><p class=\"note\">Percentage of screened reads per genome, as in fastq_screen. Hover a bar for values.</p><div class=\"legend\">");
-    for i in 0..4 {
-        write!(h, "<span style=\"--c:{}\">{}</span>", CAT_COLORS[i], CAT_LABELS[i]).unwrap();
-    }
-    h.push_str("</div>");
-    let label_w = 150.0;
-    let plot_w = 700.0;
-    let row_h = 22.0;
-    let height = (ng as f64 + 1.0) * row_h + 30.0;
-    write!(h, "<svg width=\"{}\" height=\"{}\" role=\"img\" font-size=\"11\">", label_w + plot_w + 60.0, height).unwrap();
-    for t in [0, 25, 50, 75, 100] {
-        let x = label_w + plot_w * t as f64 / 100.0;
-        write!(h, "<line x1=\"{x}\" x2=\"{x}\" y1=\"0\" y2=\"{}\" stroke=\"#e6e6e6\"/><text x=\"{x}\" y=\"{}\" text-anchor=\"middle\" fill=\"#666\">{t}%</text>", height - 22.0, height - 8.0).unwrap();
-    }
-    for g in 0..=ng {
-        let y = g as f64 * row_h + 4.0;
-        let name = if g < ng { r.genomes[g].clone() } else { "No hit".to_string() };
-        write!(h, "<text x=\"{}\" y=\"{}\" text-anchor=\"end\" fill=\"#191919\">{}</text>", label_w - 8.0, y + 11.0, esc(&name)).unwrap();
-        let segs: Vec<(f64, &str, String)> = if g < ng {
-            (0..4).map(|c| (pct(pooled[g][c + 1], tot), CAT_COLORS[c], CAT_LABELS[c].to_string())).collect()
-        } else {
-            vec![(pct(tot_nohit, tot), "#8a8a8a", "Hit no genomes".to_string())]
-        };
-        let mut x = label_w;
-        let mut sum = 0.0;
-        for (p, col, lab) in &segs {
-            let wpx = plot_w * p / 100.0;
-            if wpx > 0.0 {
-                let gap = if wpx > 3.0 { 2.0 } else { 0.0 };
-                write!(h, "<rect x=\"{x:.1}\" y=\"{y}\" width=\"{:.1}\" height=\"{}\" rx=\"2\" fill=\"{col}\"><title>{}: {}: {:.2}%</title></rect>", (wpx - gap).max(0.5), row_h - 8.0, esc(&name), lab, p).unwrap();
-            }
-            x += wpx;
-            sum += p;
-        }
-        write!(h, "<text x=\"{:.1}\" y=\"{}\" fill=\"#666\">{:.1}%</text>", x + 4.0, y + 11.0, sum).unwrap();
-    }
-    h.push_str("</svg>\n");
+    h.push_str("</ol><div id=\"sample\"></div></div></div>\n<div>");
 
-    // --- per-well heatmap table
-    h.push_str("<h2>Per well</h2><p class=\"note\">Genome columns: % of screened reads that hit only that genome (one or multiple hits). <b>Multi-genome</b>: % hitting two or more genomes. <b>No hit</b>: % hitting none. Hover a cell for the full breakdown; click a header to sort.");
-    write!(h, " Well names in red have fewer than {} screened reads.</p>", subset).unwrap();
+    // --- per-well heatmap table (samples-sheet order, not sortable)
+    h.push_str("<h2>Per barcode</h2>");
     h.push_str("<div class=\"scale\">0%<div class=\"bar\"></div>100% (square-root scale)</div><br>");
-    h.push_str("<table class=\"hm\" id=\"hm\"><thead><tr><th data-t=\"s\">Well</th><th data-t=\"n\">Assigned</th><th data-t=\"n\">Screened</th>");
+    h.push_str("<table class=\"hm\"><thead><tr><th>Well</th><th>Assigned</th><th>Screened</th>");
     for g in &r.genomes {
-        write!(h, "<th class=\"g\" data-t=\"n\">{}</th>", esc(g)).unwrap();
+        write!(h, "<th class=\"g\">{}</th>", esc(g)).unwrap();
     }
-    h.push_str("<th class=\"g\" data-t=\"n\">Multi-genome</th><th class=\"g\" data-t=\"n\">No hit</th></tr></thead><tbody>\n");
+    h.push_str("<th class=\"g\">Multi-genome</th><th class=\"g\">No hit</th></tr></thead><tbody>\n");
+    let pct = |x: u64, n: u64| if n == 0 { 0.0 } else { x as f64 * 100.0 / n as f64 };
     for w in 0..r.wells.len() {
         let n = r.screened[w];
         let multi = {
-            // reads hitting >= 2 genomes = reads with category 3/4 in any genome; count via complement
             let any_hit = n - r.nohit[w];
             let single: u64 = (0..ng).map(|g| r.cat[w][g][1] + r.cat[w][g][2]).sum();
             any_hit - single
@@ -238,12 +219,55 @@ table.hm tbody tr:hover td.w{text-decoration:underline}
         cell(&mut h, pct(r.nohit[w], n), format!("{}: {} reads hit no genome", r.wells[w], r.nohit[w]));
         h.push_str("</tr>\n");
     }
-    h.push_str("</tbody></table>\n");
-    h.push_str(r#"<script>
-document.querySelectorAll('#hm th').forEach((th,i)=>{let asc=false;th.onclick=()=>{asc=!asc;const tb=document.querySelector('#hm tbody');
-const rows=[...tb.rows];const num=th.dataset.t==='n';rows.sort((a,b)=>{let x=a.cells[i].textContent,y=b.cells[i].textContent;
-let r=num?(parseFloat(x)-parseFloat(y)):x.localeCompare(y,undefined,{numeric:true});return asc?r:-r});rows.forEach(r=>tb.appendChild(r));}});
+    h.push_str("</tbody></table></div></div>\n");
+
+    // --- data for the charts
+    h.push_str("<script>\nconst G=[");
+    for (g, name) in r.genomes.iter().enumerate() {
+        write!(h, "{}{}", if g > 0 { "," } else { "" }, js_str(name)).unwrap();
+    }
+    h.push_str("];\nconst W=[\n");
+    for w in 0..r.wells.len() {
+        write!(h, "{{n:{},b:{},a:{},s:{},h:{},c:[", js_str(&r.wells[w]), js_str(&r.barcodes[w]), r.assigned[w], r.screened[w], r.nohit[w]).unwrap();
+        for g in 0..ng {
+            let c = r.cat[w][g];
+            write!(h, "{}[{},{},{},{}]", if g > 0 { "," } else { "" }, c[1], c[2], c[3], c[4]).unwrap();
+        }
+        h.push_str("]},\n");
+    }
+    h.push_str(r##"];
+const COL=['#92c5de','#0571b0','#f4a582','#ca0020','#999999'];
+const LAB=['One hit / one genome','Multiple hits / one genome','One hit / multiple genomes','Multiple hits / multiple genomes','No hits'];
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
+// FastQ Screen bar chart: one stacked bar per genome + "No hits", y = % mapped (0-100)
+function chart(title,s,c,h){
+  const bw=18,gap=12,left=46,top=8,ph=150,bot=64;
+  const nb=G.length+1,wd=left+nb*(bw+gap)+gap,ht=top+ph+bot;
+  const y=v=>top+ph-ph*v/100,p=x=>s?x*100/s:0;
+  let o=`<div style="font-weight:600;margin:0 0 2px">${esc(title)}</div><svg width="${wd}" height="${ht}" font-size="11" role="img">`;
+  for(const t of [0,20,40,60,80,100]){o+=`<line x1="${left}" x2="${wd-gap/2}" y1="${y(t)}" y2="${y(t)}" stroke="#e6e6e6"/><text x="${left-6}" y="${y(t)+4}" text-anchor="end" fill="#666">${t}</text>`}
+  o+=`<text transform="translate(12,${top+ph/2}) rotate(-90)" text-anchor="middle" fill="#666">% Mapped</text>`;
+  for(let i=0;i<nb;i++){
+    const x=left+gap+i*(bw+gap),name=i<G.length?G[i]:'No hits';
+    const segs=i<G.length?c[i].map((v,k)=>[p(v),k]):[[p(h),4]];
+    let acc=0;
+    for(const [v,k] of segs){if(v<=0)continue;o+=`<rect x="${x}" y="${y(acc+v)}" width="${bw}" height="${ph*v/100}" fill="${COL[k]}"><title>${esc(name)}: ${LAB[k]}: ${v.toFixed(2)}%</title></rect>`;acc+=v}
+    o+=`<text transform="translate(${x+bw/2+4},${top+ph+6}) rotate(-45)" text-anchor="end" fill="#191919">${esc(name.length>14?name.slice(0,13)+'…':name)}<title>${esc(name)}</title></text>`;
+  }
+  o+=`<line x1="${left}" x2="${left}" y1="${top}" y2="${top+ph}" stroke="#999"/><line x1="${left}" x2="${wd-gap/2}" y1="${top+ph}" y2="${top+ph}" stroke="#999"/></svg>`;
+  return o;
+}
+(function(){
+  let s=0,h=0;const c=G.map(()=>[0,0,0,0]);
+  for(const w of W){s+=w.s;h+=w.h;w.c.forEach((g,i)=>g.forEach((v,k)=>c[i][k]+=v))}
+  document.getElementById('pooled').innerHTML=chart(`All wells (${s} reads screened)`,s,c,h);
+  const items=[...document.querySelectorAll('#slist li')],box=document.getElementById('sample');
+  function show(i){items.forEach(e=>e.classList.toggle('sel',+e.dataset.i===i));const w=W[i];
+    box.innerHTML=chart(`${w.n} (${w.b}): ${w.s} screened of ${w.a} assigned`,w.s,w.c,w.h)}
+  items.forEach(e=>e.onclick=()=>show(+e.dataset.i));
+  if(W.length)show(0);
+})();
 </script></body></html>
-"#);
+"##);
     h
 }
