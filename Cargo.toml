@@ -1,0 +1,20 @@
+[package]
+name = "fastq_screenwell"
+version = "0.1.0"
+edition = "2021"
+description = "Per-well contamination screen for pooled BRB-seq / DRUG-seq data (fastq_screen replacement)"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+csv = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+rayon = "1"
+rustc-hash = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
