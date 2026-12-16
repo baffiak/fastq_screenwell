@@ -27,3 +27,35 @@ pub fn fatal(m: &str) -> ! {
     msg(&format!("ERROR: {m}"));
     std::process::exit(2)
 }
+
+/// (current, peak) resident memory in bytes, from /proc/self/status.
+pub fn rss() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let get = |key: &str| {
+        s.lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|kb| kb * 1024)
+            .unwrap_or(0)
+    };
+    (get("VmRSS:"), get("VmHWM:"))
+}
+
+/// Reset the peak (VmHWM) to the current resident memory; false if not supported.
+pub fn reset_peak() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+/// Log real memory for a stage next to the prediction (GB), then reset the peak.
+pub fn mem(stage: &str, predicted: f64) {
+    let (cur, peak) = rss();
+    let gb = |b: u64| b as f64 / 1e9;
+    msg(&format!(
+        "memory {stage}: peak {:.1} GB, now {:.1} GB; predicted peak {:.1} GB",
+        gb(peak),
+        gb(cur),
+        predicted
+    ));
+    reset_peak();
+}

@@ -8,7 +8,6 @@ mod table;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use sample::Mode;
 use std::fs::OpenOptions;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -46,16 +45,13 @@ struct Args {
     /// Barcode column
     #[arg(long, default_value = "Index")]
     index: String,
-    /// What is checked for rRNA and what is screened (see README)
-    #[arg(long, value_enum, default_value_t = Mode::Estimate)]
-    mode: Mode,
-    /// Reads sampled per well (estimate, all-rrna: non-rRNA reads; subset: all reads)
-    #[arg(long, default_value_t = 100_000)]
-    subset: usize,
-    /// estimate mode: at least this many rRNA reads per well enter the rRNA %
-    #[arg(long = "rrna-floor", default_value_t = 20_000)]
-    rrna_floor: usize,
-    /// full mode: continue after the memory estimate without asking
+    /// Reads screened per well; -1 = all reads
+    #[arg(long, default_value_t = 100_000, allow_negative_numbers = true)]
+    subset: i64,
+    /// Do not remove rRNA reads before screening (rRNA is counted on the screened reads)
+    #[arg(long = "no-rrna-filter")]
+    no_rrna_filter: bool,
+    /// --subset -1: continue after the memory prediction without asking
     #[arg(long)]
     yes: bool,
     #[arg(long, default_value_t = 8)]
@@ -83,60 +79,91 @@ fn main() {
     }
 }
 
-/// full mode: estimate memory from the first reads of R2 and the file size, then ask.
-fn full_mode_check(a: &Args, ngenomes: usize) -> Result<()> {
+/// Memory prediction (GB) for each stage, from the first reads of R2 and its size.
+struct MemPlan {
+    rrna: f64,
+    phase_a: f64,
+    table: f64,
+    genomes: f64,
+}
+
+fn predict_memory(a: &Args, n: Option<usize>, nwells: usize, ngenomes: usize, rrna_gb: f64) -> Result<MemPlan> {
     const PROBE: u64 = 200_000;
     let mut r = io::FastqReader::with_buf(&a.r2, 64 << 10)?;
     let mut seq = Vec::new();
     let (mut h, mut m) = (Vec::new(), Vec::new());
     let (mut bases, mut mins) = (0u64, 0u64);
     let mut distinct = rustc_hash::FxHashSet::default();
+    let mut d_quarter = 0usize;
     while r.n < PROBE && r.next(&mut seq)? {
         bases += seq.len() as u64;
         kmer::minimizers(&seq, a.kmer, a.window, &mut h, &mut m);
         mins += m.len() as u64;
         distinct.extend(m.iter().copied());
+        if r.n == PROBE / 4 {
+            d_quarter = distinct.len();
+        }
     }
     let probed = r.n.max(1);
     let at_eof = r.n < PROBE;
     let size = std::fs::metadata(&a.r2)?.len();
     let used = r.io.bytes.load(std::sync::atomic::Ordering::Relaxed).max(1);
-    let n = if at_eof { probed } else { (size as f64 * probed as f64 / used as f64) as u64 };
+    let n_file = if at_eof { probed as f64 } else { size as f64 * probed as f64 / used as f64 };
     let len = bases as f64 / probed as f64;
     let mpr = mins as f64 / probed as f64;
-    let dfrac = distinct.len() as f64 / mins.max(1) as f64;
-    let nf = n as f64;
-    let seqs = nf * (len + 16.0); // sequence + index + well
-    let ids = nf * mpr * 4.0 + nf * 8.0; // minimizer ids + offsets
-    let distinct_est = nf * mpr * dfrac * 1.15 + (1u64 << 20) as f64;
-    let slots = ((distinct_est * 2.0) as u64).max(1 << 16).next_power_of_two();
-    let table = slots as f64 * 9.0; // keys + per-genome counters
-    let status = nf * ngenomes as f64;
+    // reads kept for screening (upper bound: every read of the file)
+    let reads = match n {
+        None => n_file,
+        Some(n) => (n as f64 * nwells as f64).min(n_file),
+    };
+    // distinct minimizers grow as reads^b; b from the probe (1/4 vs all of it)
+    let d = distinct.len().max(1) as f64;
+    let b = if at_eof || d_quarter == 0 { 1.0 } else { ((d / d_quarter as f64).ln() / 4f64.ln()).clamp(0.3, 1.0) };
+    let distinct_est = d * (reads / probed as f64).powf(b);
+    let slots = ((distinct_est * 1.15 + (1u64 << 20) as f64) * 2.0).max(65536.0) as u64;
+    let slots = slots.next_power_of_two() as f64;
     let gb = |x: f64| x / 1e9;
-    let total = seqs + ids + table + status;
+    let seqs = gb(match n {
+        None => reads * (len + 16.0),                // read store
+        Some(_) => reads * (len + 40.0 + len + 16.0), // per-read heap entries + read store
+    });
+    let ids = gb(reads * (mpr * 4.0 + 8.0));
+    let table = gb(slots * 8.0);
+    let counters = gb(slots);
+    let status = gb(reads * ngenomes as f64);
+    let plan = MemPlan {
+        rrna: rrna_gb,
+        phase_a: rrna_gb + seqs,
+        table: rrna_gb + seqs + ids + table,
+        genomes: rrna_gb + ids + table + counters + status,
+    };
     log::msg(&format!(
-        "full mode memory estimate (from the first {} reads of R2 and its file size): ~{} reads (all wells, upper bound), {:.0} bp/read, {:.1} minimizers/read",
-        probed, n, len, mpr
+        "memory prediction (first {} reads of R2 + file size): ~{:.0} reads in R2, {:.0} bp/read, {:.1} minimizers/read; {:.0} reads screened, ~{:.0} distinct minimizers (growth exponent {:.2}), {:.0} table slots",
+        probed, n_file, len, mpr, reads, distinct_est, b, slots
     ));
     log::msg(&format!(
-        "  sequences {:.1} GB + minimizer ids {:.1} GB + minimizer table <= {:.1} GB ({} slots) + per-genome results {:.1} GB = ~{:.1} GB",
-        gb(seqs), gb(ids), gb(table), slots, gb(status), gb(total)
+        "  predicted peak: rRNA set {:.1} GB; FASTQ pass {:.1} GB; minimizer table {:.1} GB; genome scans {:.1} GB",
+        plan.rrna, plan.phase_a, plan.table, plan.genomes
     ));
-    if slots > (1u64 << 32) {
-        log::msg("  the minimizer table estimate exceeds the 32-bit slot ids; the run stops if the real table is that large");
+    if slots > (1u64 << 32) as f64 {
+        log::msg("  the predicted minimizer table exceeds the 32-bit slot ids; the run stops if the real table is that large");
     }
+    Ok(plan)
+}
+
+fn confirm(a: &Args) -> Result<()> {
     if a.yes {
         log::msg("  --yes given: continuing");
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
-        bail!("full mode: not confirmed (no terminal to ask); run with --yes to continue without asking");
+        bail!("--subset -1: not confirmed (no terminal to ask); run with --yes to continue without asking");
     }
     eprint!("Continue? [y/N] ");
     let mut ans = String::new();
     std::io::stdin().read_line(&mut ans)?;
     if !matches!(ans.trim(), "y" | "Y" | "yes") {
-        bail!("full mode: stopped by user after the memory estimate");
+        bail!("stopped by user after the memory prediction");
     }
     log::msg("  confirmed: continuing");
     Ok(())
@@ -155,9 +182,14 @@ fn run() -> Result<()> {
     if !(15..=31).contains(&a.kmer) {
         bail!("--kmer must be 15-31");
     }
-    if a.window == 0 || a.subset == 0 {
-        bail!("--window and --subset must be > 0");
+    if a.window == 0 {
+        bail!("--window must be > 0");
     }
+    let n: Option<usize> = match a.subset {
+        -1 => None,
+        x if x > 0 => Some(x as usize),
+        _ => bail!("--subset must be > 0, or -1 for all reads"),
+    };
     for p in [&a.r1, &a.r2, &a.samples, &a.conf].into_iter().chain(a.rrna.iter()) {
         if !p.is_file() {
             bail!("file not found: {}", p.display());
@@ -186,7 +218,7 @@ fn run() -> Result<()> {
     let genomes = io::read_genomes(&a.conf)?;
     log::msg(&format!("{} wells, barcode length {}; {} genomes: {}", wells.len(), cb_len, genomes.len(),
         genomes.iter().map(|g| format!("{}={}", g.name, g.fasta.display())).collect::<Vec<_>>().join(", ")));
-    log::msg(&format!("mode {:?}", a.mode));
+    log::reset_peak();
 
     // --- rRNA k-mer set
     let rrna = if a.rrna.is_empty() {
@@ -198,10 +230,13 @@ fn run() -> Result<()> {
             t.names.iter().zip(&t.files).map(|(n, f)| format!("{n} ({f} file{})", if *f > 1 { "s" } else { "" })).collect::<Vec<_>>().join(", ")));
         Some(Arc::new(t))
     };
-
-    if a.mode == Mode::Full {
-        full_mode_check(&a, genomes.len())?;
+    let rrna_gb = rrna.as_ref().map(|t| t.table.capacity() as f64 * 10.0 / 1e9).unwrap_or(0.0);
+    log::mem("after rRNA set", rrna_gb);
+    let plan = predict_memory(&a, n, wells.len(), genomes.len(), rrna_gb)?;
+    if n.is_none() {
+        confirm(&a)?;
     }
+    let filter = !a.no_rrna_filter;
 
     // --- demultiplex + sample (R1, R2, main and collector threads + checkers)
     let workers = threads.saturating_sub(4).max(1);
@@ -210,9 +245,8 @@ fn run() -> Result<()> {
         r2: &a.r2,
         barcodes: &codes,
         cb_len,
-        mode: a.mode,
-        n: a.subset,
-        floor: a.rrna_floor,
+        n,
+        filter,
         k: a.kmer,
         seed: a.seed,
         workers,
@@ -227,8 +261,9 @@ fn run() -> Result<()> {
     for t in &s.timing {
         log::msg(t);
     }
+    log::mem("FASTQ pass", plan.phase_a);
 
-    // --- rRNA counts after sampling (subset / full)
+    // --- rRNA counts after sampling (no rRNA filter)
     if let (Some(t), None) = (&rrna, &s.rrna) {
         let tr = Instant::now();
         s.rrna = Some(sample::count_rrna(&s.reads, wells.len(), a.kmer, t));
@@ -255,6 +290,7 @@ fn run() -> Result<()> {
     // --- read minimizer table
     let rs = screen::build_readset(&s.reads, a.kmer, a.window);
     log::msg(&format!("read minimizer table: {} distinct minimizers ({} slots)", rs.table.len(), rs.table.capacity()));
+    log::mem("minimizer table", plan.table);
     s.reads.drop_sequences();
     let read_well = std::mem::take(&mut s.reads.well);
 
@@ -269,6 +305,7 @@ fn run() -> Result<()> {
             hit as f64 * 100.0 / st.len().max(1) as f64));
         status.push(st);
     }
+    log::mem("genome scans", plan.genomes);
 
     // --- outputs
     let groups = rrna.as_ref().map(|t| t.names.clone()).unwrap_or_default();
@@ -284,18 +321,21 @@ fn run() -> Result<()> {
     );
     let tsv = a.outdir.join("fastq_screenwell.tsv");
     std::fs::write(&tsv, res.tsv())?;
-    let mode_txt = match a.mode {
-        Mode::Estimate => format!("estimate: {} random non-rRNA reads per well screened; rRNA % from the smallest-key reads (>= {} non-rRNA and >= {} rRNA reads per well, or all)", a.subset, a.subset, a.rrna_floor),
-        Mode::AllRrna => format!("all-rrna: every read checked for rRNA; {} random non-rRNA reads per well screened", a.subset),
-        Mode::Subset => format!("subset: {} random reads per well, no rRNA filter, screened against rRNA and genomes", a.subset),
-        Mode::Full => "full: every read, no rRNA filter, screened against rRNA and genomes".into(),
+    let reads_txt = match n {
+        Some(x) => format!("{x} random reads per well"),
+        None => "all reads".into(),
+    };
+    let mode_txt = if filter && rrna.is_some() {
+        format!("every read checked for rRNA; {reads_txt}, rRNA reads removed, screened")
+    } else {
+        format!("{reads_txt} screened, rRNA not removed")
     };
     let summary = vec![
         ("R1".into(), a.r1.display().to_string()),
         ("R2".into(), a.r2.display().to_string()),
         ("Samples".into(), format!("{} ({} wells)", a.samples.display(), wells.len())),
         ("Read pairs".into(), format!("{} total, {} assigned ({:.1}%, exact barcode match)", s.total_pairs, assigned_total, pct(assigned_total, s.total_pairs))),
-        ("Mode".into(), mode_txt),
+        ("Sampling".into(), mode_txt),
         ("Screened".into(), format!("{} reads", screened_total)),
         ("rRNA database".into(), if a.rrna.is_empty() { "none".into() } else { a.rrna.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ") }),
         ("rRNA rule".into(), format!("every 3rd {}-mer looked up; rRNA if one group alone has >= 20% of them; group = most hits", a.kmer)),
@@ -303,7 +343,7 @@ fn run() -> Result<()> {
         ("Hit rule".into(), format!("k={} minimizers (w={}); hit if >= {:.0}% of a read's minimizers are in the genome; multiple hits if most matched k-mers are multi-copy", a.kmer, a.window, a.min_frac * 100.0)),
         ("Run time".into(), format!("{:.1} s", t0.elapsed().as_secs_f64())),
     ];
-    let low = if a.mode == Mode::Full { 0 } else { a.subset };
+    let low = n.unwrap_or(0);
     let html = a.outdir.join("fastq_screenwell_report.html");
     std::fs::write(&html, report::html(&res, &summary, low))?;
     log::msg(&format!("wrote {} and {}", tsv.display(), html.display()));

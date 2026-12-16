@@ -3,24 +3,15 @@
 //!
 //! Every read gets a random key (hash of the seed and its position in the file).
 //! A well's sample is the N reads with the smallest keys (bottom-N), which is a
-//! uniform random sample of the well. The thread layout is the same in every
-//! mode:
+//! uniform random sample of the well; with N = all, every read is kept.
 //!
 //!   R1 reader + R2 reader -> main (barcode, key, candidate test)
 //!     -> checkers (any number, shared queue: rRNA / informative check)
 //!     -> collector (one thread: owns the per-well samples)
 //!
-//! Modes:
-//! - estimate: candidates are reads whose key could still enter either the N
-//!   smallest-key non-rRNA reads or the `floor` smallest-key rRNA reads of the
-//!   well. rRNA % = rRNA among all reads with key <= C, C = the larger of the two
-//!   final thresholds (every such read was checked: thresholds only fall).
-//! - all-rrna: every assigned read is checked for rRNA (exact counts); the
-//!   screened sample is the N smallest-key non-rRNA reads.
-//! - subset: no rRNA filter; the screened sample is the N smallest-key reads.
-//! - full: no rRNA filter; every read is screened.
-//!
-//! In subset and full, rRNA is counted afterwards on the screened reads.
+//! With the rRNA filter, every assigned read is checked for rRNA (exact counts)
+//! and only non-rRNA reads are sampled. Without it, rRNA is counted afterwards
+//! on the screened reads.
 
 use crate::io::FastqReader;
 use crate::kmer::{encode_barcode, for_each_canonical, low_complexity, mix};
@@ -38,18 +29,6 @@ const BATCH: usize = 1 << 16;
 const CAND_BATCH: usize = 4096;
 const RRNA_STRIDE: usize = 3;
 const STORE_CHUNK: usize = 256 << 20;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
-pub enum Mode {
-    /// rRNA % from the smallest-key reads (>= --subset non-rRNA and >= --rrna-floor rRNA reads per well); --subset non-rRNA reads screened
-    Estimate,
-    /// rRNA checked on every assigned read; --subset non-rRNA reads screened
-    AllRrna,
-    /// no rRNA filter; --subset random reads per well screened against rRNA and genomes
-    Subset,
-    /// no rRNA filter; every assigned read screened against rRNA and genomes
-    Full,
-}
 
 /// Reads stored in large chunks (no per-read allocation).
 pub struct ReadStore {
@@ -168,7 +147,7 @@ pub struct SampleResult {
     pub assigned: Vec<u64>,
     pub total_pairs: u64,
     pub unmatched: u64,
-    /// Set in estimate / all-rrna mode when an rRNA set is given.
+    /// Set when the rRNA filter is on and an rRNA set is given.
     pub rrna: Option<RrnaCounts>,
     pub rejected_uninformative: u64,
     pub timing: Vec<String>,
@@ -179,9 +158,10 @@ pub struct SampleParams<'a> {
     pub r2: &'a Path,
     pub barcodes: &'a [u64],
     pub cb_len: usize,
-    pub mode: Mode,
-    pub n: usize,
-    pub floor: usize,
+    /// Reads per well; None = all reads.
+    pub n: Option<usize>,
+    /// Remove rRNA reads before sampling (needs `rrna`).
+    pub filter: bool,
     pub k: usize,
     pub seed: u64,
     pub workers: usize,
@@ -204,14 +184,9 @@ impl CandBatch {
     }
 }
 
-const KIND_KEEP: u8 = 0;
-const KIND_UNINF: u8 = 254;
-const KIND_KEY_ONLY: u8 = 255; // non-rRNA, no sequence sent (key above the sample threshold)
-// 1..=16: rRNA group + 1
-
 struct ResBatch {
     data: Vec<u8>,
-    items: Vec<(u32, u64, u8, u32, u32)>, // well, key, kind, start, end
+    items: Vec<(u32, u64, u32, u32)>, // well, key, start, end (non-rRNA reads to keep)
 }
 
 impl ResBatch {
@@ -242,21 +217,18 @@ fn secs(d: Duration) -> f64 {
 pub fn sample(p: SampleParams) -> Result<SampleResult> {
     let t_phase = Instant::now();
     let nwells = p.barcodes.len();
-    let mode = p.mode;
     let mut bc_map: FxHashMap<u64, u32> = FxHashMap::default();
     for (i, &b) in p.barcodes.iter().enumerate() {
         if bc_map.insert(b, i as u32).is_some() {
             bail!("duplicate barcode in samples sheet");
         }
     }
-    let has_rrna = p.rrna.is_some();
-    // rRNA is checked during sampling only in estimate / all-rrna
-    let check_rrna = has_rrna && matches!(mode, Mode::Estimate | Mode::AllRrna);
-    let floor_on = check_rrna && mode == Mode::Estimate && p.floor > 0;
-    let all_cand = mode == Mode::Full || (mode == Mode::AllRrna && has_rrna);
+    let check_rrna = p.filter && p.rrna.is_some();
+    let keep_all = p.n.is_none();
+    let n = p.n.unwrap_or(usize::MAX);
+    // every read goes to the checkers when all are kept or all are checked for rRNA
+    let all_cand = keep_all || check_rrna;
     let thr_n: Arc<Vec<AtomicU64>> = Arc::new((0..nwells).map(|_| AtomicU64::new(u64::MAX)).collect());
-    let thr_r: Arc<Vec<AtomicU64>> =
-        Arc::new((0..nwells).map(|_| AtomicU64::new(if floor_on { u64::MAX } else { 0 })).collect());
 
     // --- reader threads
     let (tx1, rx1): (Sender<Vec<u64>>, Receiver<Vec<u64>>) = bounded(8);
@@ -318,44 +290,22 @@ pub fn sample(p: SampleParams) -> Result<SampleResult> {
     // --- collector (owns the samples)
     let nw = p.workers.max(1);
     let (rtx, rrx): (Sender<ResBatch>, Receiver<ResBatch>) = bounded(4 * nw);
-    let (n, floor) = (p.n, p.floor);
     let thr_n_c = thr_n.clone();
-    let thr_r_c = thr_r.clone();
     let hc = std::thread::spawn(move || {
         let mut t = T::default();
         let mut store = ReadStore::new();
         let mut heaps: Vec<BinaryHeap<(u64, Box<[u8]>)>> = (0..nwells).map(|_| BinaryHeap::new()).collect();
-        let mut rheaps: Vec<BinaryHeap<u64>> = (0..nwells).map(|_| BinaryHeap::new()).collect();
-        let mut keys: Vec<Vec<(u64, u8)>> = (0..nwells).map(|_| Vec::new()).collect();
         let mut s = Instant::now();
         for b in rrx {
             t.wait_in += s.elapsed();
             let s0 = Instant::now();
-            for &(w, key, kind, st, en) in &b.items {
-                let wi = w as usize;
-                if mode == Mode::Estimate {
-                    keys[wi].push((key, kind));
-                }
-                if floor_on && (1..=MAX_GROUPS as u8).contains(&kind) {
-                    let h = &mut rheaps[wi];
-                    if h.len() < floor || key < *h.peek().unwrap() {
-                        h.push(key);
-                        if h.len() > floor {
-                            h.pop();
-                        }
-                        if h.len() >= floor {
-                            thr_r_c[wi].store(*h.peek().unwrap(), Relaxed);
-                        }
-                    }
-                }
-                if kind != KIND_KEEP {
-                    continue;
-                }
+            for &(w, key, st, en) in &b.items {
                 let seq = &b.data[st as usize..en as usize];
-                if mode == Mode::Full {
+                if keep_all {
                     store.push(w, seq);
                     continue;
                 }
+                let wi = w as usize;
                 let h = &mut heaps[wi];
                 if h.len() >= n && key >= h.peek().unwrap().0 {
                     continue;
@@ -372,7 +322,7 @@ pub fn sample(p: SampleParams) -> Result<SampleResult> {
             s = Instant::now();
         }
         t.wait_in += s.elapsed();
-        (store, heaps, rheaps, keys, t)
+        (store, heaps, t)
     });
 
     // --- checkers (shared queue)
@@ -387,7 +337,7 @@ pub fn sample(p: SampleParams) -> Result<SampleResult> {
         chandles.push(std::thread::spawn(move || {
             let mut t = T::default();
             let mut uninf = 0u64;
-            let mut counts = if mode == Mode::AllRrna && check_rrna { Some(RrnaCounts::new(nwells, rrna.as_ref().unwrap().names.len())) } else { None };
+            let mut counts = if check_rrna { Some(RrnaCounts::new(nwells, rrna.as_ref().unwrap().names.len())) } else { None };
             let rset = if check_rrna { rrna.as_deref() } else { None };
             let mut s = Instant::now();
             for b in crx {
@@ -404,26 +354,16 @@ pub fn sample(p: SampleParams) -> Result<SampleResult> {
                             c.groups[wi][g as usize] += 1;
                         }
                     }
-                    let kind = match v {
-                        Verdict::Uninformative => {
-                            uninf += 1;
-                            KIND_UNINF
-                        }
-                        Verdict::Rrna(g) => g + 1,
+                    match v {
+                        Verdict::Uninformative => uninf += 1,
+                        Verdict::Rrna(_) => {}
                         Verdict::Keep => {
-                            if mode == Mode::Full || key < thr_n[wi].load(Relaxed) {
+                            if keep_all || key < thr_n[wi].load(Relaxed) {
                                 let os = out.data.len() as u32;
                                 out.data.extend_from_slice(seq);
-                                out.items.push((w, key, KIND_KEEP, os, out.data.len() as u32));
-                                continue;
+                                out.items.push((w, key, os, out.data.len() as u32));
                             }
-                            KIND_KEY_ONLY
                         }
-                    };
-                    // the collector needs non-kept reads only for the estimate
-                    // counts and the rRNA floor
-                    if mode == Mode::Estimate {
-                        out.items.push((w, key, kind, 0, 0));
                     }
                 }
                 t.busy += s0.elapsed();
@@ -477,7 +417,7 @@ pub fn sample(p: SampleParams) -> Result<SampleResult> {
             let wi = w as usize;
             assigned[wi] += 1;
             let key = mix(p.seed ^ idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            if !all_cand && key >= thr_n[wi].load(Relaxed).max(thr_r[wi].load(Relaxed)) {
+            if !all_cand && key >= thr_n[wi].load(Relaxed) {
                 continue;
             }
             let cs = cand.data.len() as u32;
@@ -505,7 +445,7 @@ pub fn sample(p: SampleParams) -> Result<SampleResult> {
     }
     let mut tc = T::default();
     let mut rej_u = 0u64;
-    let mut counts = if mode == Mode::AllRrna && check_rrna { Some(RrnaCounts::new(nwells, p.rrna.as_ref().unwrap().names.len())) } else { None };
+    let mut counts = if check_rrna { Some(RrnaCounts::new(nwells, p.rrna.as_ref().unwrap().names.len())) } else { None };
     for h in chandles {
         let (u, c, t) = h.join().expect("checker panicked");
         rej_u += u;
@@ -514,34 +454,11 @@ pub fn sample(p: SampleParams) -> Result<SampleResult> {
             all.add(&c);
         }
     }
-    let (mut store, heaps, rheaps, keys, tcol) = hc.join().expect("collector panicked");
+    let (mut store, heaps, tcol) = hc.join().expect("collector panicked");
     let t_end = t_phase.elapsed();
-
-    if mode == Mode::Estimate && check_rrna {
-        let ng = p.rrna.as_ref().unwrap().names.len();
-        let mut c = RrnaCounts::new(nwells, ng);
-        for w in 0..nwells {
-            let tn = if heaps[w].len() >= n { heaps[w].peek().unwrap().0 } else { u64::MAX };
-            let tr = if !floor_on { 0 } else if rheaps[w].len() >= floor { *rheaps[w].peek().unwrap() } else { u64::MAX };
-            let cut = tn.max(tr);
-            for &(key, kind) in &keys[w] {
-                if key <= cut {
-                    c.basis[w] += 1;
-                    if (1..=MAX_GROUPS as u8).contains(&kind) {
-                        c.groups[w][(kind - 1) as usize] += 1;
-                    }
-                }
-            }
-        }
-        counts = Some(c);
-    }
-    drop(keys);
-    drop(rheaps);
-    if mode != Mode::Full {
-        for (w, heap) in heaps.into_iter().enumerate() {
-            for (_, s) in heap.into_vec() {
-                store.push(w as u32, &s);
-            }
+    for (w, heap) in heaps.into_iter().enumerate() {
+        for (_, s) in heap.into_vec() {
+            store.push(w as u32, &s);
         }
     }
 
@@ -570,7 +487,7 @@ pub fn sample(p: SampleParams) -> Result<SampleResult> {
     })
 }
 
-/// rRNA counts on the stored reads (subset / full mode): basis = screened reads.
+/// rRNA counts on the stored reads (no rRNA filter): basis = screened reads.
 pub fn count_rrna(store: &ReadStore, nwells: usize, k: usize, rrna: &RrnaSet) -> RrnaCounts {
     use rayon::prelude::*;
     const CH: usize = 1 << 16;
