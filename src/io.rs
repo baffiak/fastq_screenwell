@@ -5,36 +5,72 @@ use flate2::read::MultiGzDecoder;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::Instant;
 
 const BUF: usize = 4 << 20;
 
-pub fn open_any(path: &Path) -> Result<Box<dyn BufRead + Send>> {
+/// Bytes read from disk and time spent in the read calls (disk / page cache),
+/// as opposed to decompression and parsing.
+#[derive(Default)]
+pub struct IoStats {
+    pub bytes: AtomicU64,
+    pub nanos: AtomicU64,
+}
+
+struct TimedFile {
+    f: File,
+    st: Arc<IoStats>,
+}
+
+impl Read for TimedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let t = Instant::now();
+        let n = self.f.read(buf)?;
+        self.st.nanos.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        self.st.bytes.fetch_add(n as u64, Relaxed);
+        Ok(n)
+    }
+}
+
+pub fn open_any_with(path: &Path, buf: usize) -> Result<(Box<dyn BufRead + Send>, Arc<IoStats>)> {
     let mut f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut magic = [0u8; 2];
     let n = f.read(&mut magic)?;
     drop(f);
-    let f = File::open(path)?;
+    let st = Arc::new(IoStats::default());
+    let f = TimedFile { f: File::open(path)?, st: st.clone() };
     if n == 2 && magic == [0x1f, 0x8b] {
-        Ok(Box::new(BufReader::with_capacity(
-            BUF,
-            MultiGzDecoder::new(BufReader::with_capacity(BUF, f)),
-        )))
+        Ok((Box::new(BufReader::with_capacity(buf, MultiGzDecoder::new(BufReader::with_capacity(buf, f)))), st))
     } else {
-        Ok(Box::new(BufReader::with_capacity(BUF, f)))
+        Ok((Box::new(BufReader::with_capacity(buf, f)), st))
     }
 }
 
-/// Minimal 4-line FASTQ reader; `next` fills `seq` and returns false at EOF.
+pub fn open_any(path: &Path) -> Result<Box<dyn BufRead + Send>> {
+    Ok(open_any_with(path, BUF)?.0)
+}
+
+/// 4-line FASTQ reader; `next` fills `seq` and returns false at EOF.
+/// Blank lines between records are skipped. Line 1 must start with '@' and
+/// line 3 with '+'; the quality line is not checked (it may be empty).
 pub struct FastqReader {
     r: Box<dyn BufRead + Send>,
     line: Vec<u8>,
     pub path: PathBuf,
     pub n: u64,
+    pub io: Arc<IoStats>,
 }
 
 impl FastqReader {
     pub fn new(path: &Path) -> Result<Self> {
-        Ok(Self { r: open_any(path)?, line: Vec::with_capacity(512), path: path.to_path_buf(), n: 0 })
+        Self::with_buf(path, BUF)
+    }
+
+    pub fn with_buf(path: &Path, buf: usize) -> Result<Self> {
+        let (r, io) = open_any_with(path, buf)?;
+        Ok(Self { r, line: Vec::with_capacity(512), path: path.to_path_buf(), n: 0, io })
     }
 
     #[inline]
@@ -44,8 +80,13 @@ impl FastqReader {
     }
 
     pub fn next(&mut self, seq: &mut Vec<u8>) -> Result<bool> {
-        if self.read_line()? == 0 {
-            return Ok(false);
+        loop {
+            if self.read_line()? == 0 {
+                return Ok(false);
+            }
+            if !self.line.iter().all(|&b| matches!(b, b'\n' | b'\r' | b' ' | b'\t')) {
+                break;
+            }
         }
         if self.line[0] != b'@' {
             bail!("{}: record {} does not start with '@'", self.path.display(), self.n + 1);
@@ -63,9 +104,13 @@ impl FastqReader {
             }
         }
         seq.extend_from_slice(s);
-        if self.read_line()? == 0 || self.read_line()? == 0 {
+        if self.read_line()? == 0 {
             bail!("{}: truncated record {}", self.path.display(), self.n + 1);
         }
+        if self.line[0] != b'+' {
+            bail!("{}: record {}: third line does not start with '+'", self.path.display(), self.n + 1);
+        }
+        self.read_line()?; // quality: not checked, may be empty or missing at EOF
         self.n += 1;
         Ok(true)
     }

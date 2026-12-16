@@ -1,7 +1,7 @@
 //! Lock-free open-addressing k-mer set. The slot index is the k-mer id.
 
 use crate::kmer::mix;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 pub struct KmerTable {
     keys: Vec<AtomicU64>,
@@ -14,6 +14,12 @@ pub fn zeroed_atomic_u64(n: usize) -> Vec<AtomicU64> {
     let mut v = std::mem::ManuallyDrop::new(vec![0u64; n]);
     // SAFETY: AtomicU64 has the same size and alignment as u64.
     unsafe { Vec::from_raw_parts(v.as_mut_ptr() as *mut AtomicU64, v.len(), v.capacity()) }
+}
+
+pub fn zeroed_atomic_u16(n: usize) -> Vec<AtomicU16> {
+    let mut v = std::mem::ManuallyDrop::new(vec![0u16; n]);
+    // SAFETY: AtomicU16 has the same size and alignment as u16.
+    unsafe { Vec::from_raw_parts(v.as_mut_ptr() as *mut AtomicU16, v.len(), v.capacity()) }
 }
 
 /// View a byte slice as atomics (same layout).
@@ -56,8 +62,11 @@ impl KmerTable {
                 match self.keys[idx].compare_exchange(0, key, Relaxed, Relaxed) {
                     Ok(_) => {
                         if self.count.fetch_add(1, Relaxed) >= self.limit {
-                            eprintln!("k-mer table overflow (estimate too low); aborting");
-                            std::process::exit(2);
+                            crate::log::fatal(&format!(
+                                "k-mer table overflow: more than {} distinct k-mers in a table sized for an estimate of about {}",
+                                self.limit,
+                                self.keys.len() / 2
+                            ));
                         }
                         return idx as u32;
                     }

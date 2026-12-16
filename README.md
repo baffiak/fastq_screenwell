@@ -29,7 +29,8 @@ Kept from FastQ Screen:
 - The **pooled bar chart** of those categories per genome.
 
 The read layout is fixed: **R1** starts with the cell barcode (its length is taken from the
-samples sheet), **R2** is cDNA and is the read that gets screened.
+samples sheet), **R2** is cDNA and is the read that gets screened. FASTQ records are 4 lines; line 1 must start
+with `@` and line 3 with `+`; blank lines between records are skipped.
 
 ## What is different
 
@@ -39,15 +40,33 @@ R1 and R2 are read once, together. The barcode is the first N bases of R1, match
 (0 mismatches) in a hash map. Nothing is written per well. With 600 wells you get one table and
 one report, not 600 FASTQs and 1,800 screen files.
 
-### Subsampling and rRNA removal in the same pass
+### Subsampling and rRNA in the same pass
 
-Each read gets a random key, and each well keeps the N reads with the smallest keys (bottom-N
-sampling, a uniform random sample). Once a well holds N reads, any read with a larger key is
-dropped at the cost of one comparison. Only reads that could still enter the sample are checked
-for rRNA, against a k-mer set built from the `--rrna` FASTA files (all SortMeRNA reference files
-can be given at once). A read counts as rRNA when at least 20% of its sampled k-mers are in that
-set. rRNA reads, and reads made only of homopolymer or short-repeat k-mers (poly-A tails), never
-enter the sample. Each well therefore ends up with N non-rRNA reads, assuming it has that many.
+Each read gets a random key (a hash of the seed and the read's position in the file), and each
+well keeps the N reads with the smallest keys (bottom-N sampling, a uniform random sample over the
+whole file). Reads made only of homopolymer or short-repeat k-mers, or shorter than k, never enter
+the sample.
+
+**rRNA groups.** Every `mtDNA_*` file given to `--rrna` is one group, `mtDNA`. Every other file is
+its own group, named after the file without `silva-`/`rfam-`, `-database` and `-idNN`
+(`silva-euk-18s-id95.fasta` → `euk-18s`). Each rRNA k-mer stores every group it occurs in. Every
+3rd k-mer of a read is looked up; a read is rRNA when one group alone has at least 20% of the
+looked-up k-mers (and at least 2). The read goes to the group with the most hits; on a tie, to the
+group whose file comes first in `--rrna`. At most 16 groups.
+
+**Modes (`--mode`).**
+
+| Mode | rRNA % per well | Screened against the genomes |
+|---|---|---|
+| `estimate` (default) | from the smallest-key reads of the well: enough of them to hold `--subset` non-rRNA **and** `--rrna-floor` rRNA reads, or all reads of the well | `--subset` random non-rRNA reads |
+| `all-rrna` | every assigned read is checked | `--subset` random non-rRNA reads |
+| `subset` | on the screened reads | `--subset` random reads, no rRNA filter |
+| `full` | on the screened reads | every assigned read, no rRNA filter |
+
+In `estimate`, the reads the rRNA % is calculated from are selected by key only, like the screened
+sample, so they are spread evenly over the whole file. `full` first prints a memory estimate and
+asks before continuing (`--yes` skips the question; without a terminal and without `--yes` it
+stops).
 
 ### Screening without an aligner
 
@@ -93,7 +112,10 @@ Optional:
 
 - **`--rrna`**: one or more rRNA FASTA files. Without it, rRNA is not removed.
 - **`--sampleID`** (`SampleID`), **`--index`** (`Index`): column names in the samples sheet.
+- **`--mode`** (`estimate`): `estimate`, `all-rrna`, `subset` or `full` (see above).
 - **`--subset`** (`100000`): reads per well.
+- **`--rrna-floor`** (`20000`): `estimate` mode: minimum rRNA reads per well in the rRNA %.
+- **`--yes`**: `full` mode: continue after the memory estimate without asking.
 - **`--threads`** (`8`).
 - **`--outdir`** (`qc/fastq_screen`).
 - **`--min-frac`** (`0.3`), **`--kmer`** (`25`), **`--window`** (`8`): hit rule. Change these
@@ -103,13 +125,19 @@ Optional:
 ## Outputs (in `--outdir`)
 
 - `fastq_screenwell.tsv`: long table, one row per well × genome, with counts and percentages for
-  every category, assigned and screened read counts, and the barcode. Made to be read by other
-  scripts.
+  every category, assigned and screened read counts, and the barcode. At the end of each row:
+  `hit_unique` / `pct_hit_unique` (reads that hit only this genome), `hit_total` / `pct_hit_total`
+  (all reads that hit this genome), and with `--rrna`: `rrna_reads_tested`, `rrna_total`,
+  `pct_rrna_total` and `pct_rrna_<group>` for each group (the same values on every genome row of a
+  well).
 - `fastq_screenwell_report.html`: a single file with no external dependencies. It has the run
-  summary, the pooled FastQ Screen-style chart, and a per-well heatmap. Click a column header to
-  sort by it, which is how you find the three bad wells out of 600. Hover a cell for the full
-  breakdown.
-- `fastq_screenwell.log`: timings and counts.
+  summary, the pooled FastQ Screen-style chart, per-sample charts and a per-well heatmap with
+  three views: **Unique** (reads that hit only that genome; scale 0 to the highest value in the
+  view), **Total** (all reads that hit that genome; scale 0–100) and **rRNA** (% per rRNA group;
+  0–100). The rRNA % column is shown in every view. Hover a cell for the full breakdown.
+- `fastq_screenwell.log`: timings and counts, including how long each stage of the FASTQ pass was
+  busy or waiting (R1/R2 readers with time spent reading from disk, main thread, checkers,
+  collector). Errors that stop the run are written here too.
 
 ## References
 
